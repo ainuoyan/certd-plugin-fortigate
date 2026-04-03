@@ -1,6 +1,6 @@
 # 🚀 Fortinet Deploy To FortiGate
 
-一个用于 **自动部署证书到 FortiGate 防火墙** 的 Certd 插件，支持证书导入、SSL VPN 切换以及历史证书清理。
+一个用于 **自动部署证书到 FortiGate 防火墙** 的 Certd 插件，支持证书导入、SSL VPN 证书切换以及历史证书清理。
 
 ---
 
