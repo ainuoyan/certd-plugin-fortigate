@@ -1,0 +1,236 @@
+name: FortinetDeployToFortiGate
+icon: cbi:fortinet
+title: 飞塔-部署证书至飞塔防火墙
+group: other
+desc: null
+setting: null
+sysSetting: null
+type: custom
+disabled: false
+version: 1.0.0
+pluginType: deploy
+author: ainuoyan
+input:
+  cert:
+    title: 前置任务证书
+    helper: 请选择前置申请证书步骤输出的证书
+    component:
+      name: output-selector
+      vModel: modelValue
+      from:
+        - ':cert:'
+    required: true
+  fortigateIp:
+    title: FortiGate IP / 域名
+    helper: FortiGate 管理地址，例如 192.168.100.1
+    component:
+      placeholder: 192.168.100.1
+    required: true
+  fortigatePort:
+    title: 管理端口
+    value: '443'
+    component:
+      placeholder: '443'
+    required: true
+  apiToken:
+    title: API Token
+    helper: 在 System > Administrators > REST API Admin 中生成
+    component:
+      name: a-input-password
+      vModel: value
+    required: true
+  vdom:
+    title: VDOM
+    value: root
+    component:
+      placeholder: root
+    required: true
+  certBaseName:
+    title: 证书基础名称
+    helper: 实际名称会自动拼接时间戳，建议不超过 25 个字符
+    value: certd-cert
+    component:
+      placeholder: certd-cert
+    required: true
+  switchSslVpn:
+    title: 切换 SSL VPN 证书
+    helper: 开启后将自动把 SSL VPN 的 servercert 切换为新证书
+    value: true
+    component:
+      name: a-switch
+      vModel: checked
+    required: false
+  cleanOldCerts:
+    title: 清理历史证书
+    helper: 开启后将删除所有包含"证书基础名称"且未被 SSL VPN 使用的旧版本证书
+    value: true
+    component:
+      name: a-switch
+      vModel: checked
+    required: false
+showRunStrategy: true
+default:
+  strategy:
+    runStrategy: 1
+content: |-
+  const https = await import("https");
+  const { AbstractTaskPlugin } = await import("@certd/pipeline");
+
+  return class DeployToFortigate extends AbstractTaskPlugin {
+    cert;
+    fortigateIp;
+    fortigatePort;
+    apiToken;
+    vdom;
+    certBaseName;
+    switchSslVpn;
+    cleanOldCerts;
+
+    async execute() {
+      // ── 0. 前置校验 ──────────────────────────────────────────────
+      const crt = this.cert?.crt;
+      const key = this.cert?.key;
+      if (!crt || !key) {
+        throw new Error("证书或私钥为空，终止部署");
+      }
+
+      const host        = this.fortigateIp;
+      const port        = this.fortigatePort || "443";
+      const token       = this.apiToken;
+      const vdom        = this.vdom || "root";
+      const baseName    = this.certBaseName || "certd-cert";
+      const doSwitchVpn = this.switchSslVpn !== false;
+      const doCleanOld  = this.cleanOldCerts !== false;
+
+      this.logger.info(`连接 FortiGate: https://${host}:${port}  vdom=${vdom}`);
+      this.logger.info(`选项 — 切换SSL VPN: ${doSwitchVpn}  清理历史证书: ${doCleanOld}`);
+
+      // ── 工具：Base64 编码 ─────────────────────────────────────────
+      const toBase64 = (str) => Buffer.from(str, "utf-8").toString("base64");
+
+      // ── 工具：FortiGate REST API 请求封装 ────────────────────────
+      const fgRequest = (method, path, body) =>
+        new Promise((resolve, reject) => {
+          const bodyStr = body ? JSON.stringify(body) : "";
+          const options = {
+            hostname: host,
+            port: parseInt(port, 10),
+            path: `${path}?access_token=${token}&vdom=${encodeURIComponent(vdom)}`,
+            method,
+            rejectUnauthorized: false,
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": Buffer.byteLength(bodyStr),
+            },
+          };
+          const req = https.request(options, (res) => {
+            let data = "";
+            res.on("data", (chunk) => { data += chunk; });
+            res.on("end", () => {
+              if (!data || data.trim() === "") { resolve({ status: "success" }); return; }
+              try { resolve(JSON.parse(data)); }
+              catch (e) { reject(new Error(`响应解析失败: ${data.slice(0, 200)}`)); }
+            });
+          });
+          req.on("error", (e) => reject(e));
+          if (bodyStr) req.write(bodyStr);
+          req.end();
+        });
+
+      // ── 工具：删除证书 ────────────────────────────────────────────
+      const deleteCert = async (certName, softFail = false) => {
+        this.logger.info(`删除证书: ${certName}`);
+        try {
+          const result = await fgRequest(
+            "DELETE",
+            `/api/v2/cmdb/vpn.certificate/local/${encodeURIComponent(certName)}`,
+            null
+          );
+          if (result?.status === "error") {
+            const msg = `证书删除失败: ${certName}  ${JSON.stringify(result)}`;
+            if (softFail) this.logger.warn(msg);
+            else throw new Error(msg);
+          } else {
+            this.logger.info(`删除成功: ${certName}`);
+          }
+        } catch (err) {
+          const msg = `删除出错: ${certName}  ${String(err)}`;
+          if (softFail) this.logger.warn(msg);
+          else throw err;
+        }
+      };
+
+      // ── Step 1：查询当前 SSL VPN 正在使用的证书 ──────────────────
+      this.logger.info("Step 1 — 查询当前 SSL VPN 证书...");
+      const vpnConfig = await fgRequest("GET", "/api/v2/cmdb/vpn.ssl/settings", null);
+      const currentCertName = vpnConfig?.results?.servercert ?? "";
+      this.logger.info(`当前 SSL VPN 证书: ${currentCertName}`);
+
+      // ── Step 2：清理历史旧证书（可选）────────────────────────────
+      if (doCleanOld) {
+        this.logger.info("Step 2 — 查询本地证书列表，清理历史版本...");
+        const certList = await fgRequest("GET", "/api/v2/cmdb/vpn.certificate/local", null);
+        const allCerts = certList?.results ?? [];
+        this.logger.info(`共找到 ${allCerts.length} 张本地证书`);
+
+        const toClean = allCerts.filter(
+          (c) => c.name?.includes(baseName) && c.name !== currentCertName
+        );
+        this.logger.info(
+          `需清理 ${toClean.length} 张旧证书: ${toClean.map((c) => c.name).join(", ") || "（无）"}`
+        );
+        for (const c of toClean) {
+          await deleteCert(c.name, false);
+        }
+      } else {
+        this.logger.info("Step 2 — 已跳过（清理历史证书已关闭）");
+      }
+
+      // ── Step 3：生成新证书名 ──────────────────────────────────────
+      const timestamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "");
+      const newCertName = `${baseName}-${timestamp}`;
+      this.logger.info(`Step 3 — 新证书名: ${newCertName}`);
+
+      // ── Step 4：导入新证书 ────────────────────────────────────────
+      this.logger.info("Step 4 — 导入新证书...");
+      const importResult = await fgRequest(
+        "POST",
+        "/api/v2/monitor/vpn-certificate/local/import",
+        {
+          type: "regular",
+          certname: newCertName,
+          file_content: toBase64(crt),
+          key_file_content: toBase64(key),
+          scope: "vdom",
+        }
+      );
+      this.logger.info(`导入结果: ${JSON.stringify(importResult)}`);
+      if (!importResult || importResult.status !== "success") {
+        throw new Error(`证书导入失败: ${JSON.stringify(importResult)}`);
+      }
+
+      // ── Step 5：切换 SSL VPN 证书（可选）────────────────────────
+      if (doSwitchVpn) {
+        this.logger.info("Step 5 — 切换 SSL VPN 证书...");
+        const switchResult = await fgRequest(
+          "PUT",
+          "/api/v2/cmdb/vpn.ssl/settings",
+          { servercert: newCertName }
+        );
+        this.logger.info(`切换结果: ${JSON.stringify(switchResult)}`);
+        if (!switchResult || switchResult.status !== "success") {
+          throw new Error(`SSL VPN 切换失败: ${JSON.stringify(switchResult)}`);
+        }
+
+        // 切换成功后删除旧证书（软失败）
+        if (currentCertName && currentCertName !== newCertName) {
+          this.logger.info(`Step 5.1 — 删除已替换的旧证书: ${currentCertName}`);
+          await deleteCert(currentCertName, true);
+        }
+      } else {
+        this.logger.info("Step 5 — 已跳过（切换 SSL VPN 证书已关闭）");
+      }
+
+      this.logger.info(`✅ 部署完成 — 旧: ${currentCertName || "（无）"}  新: ${newCertName}`);
+    }
+  };
